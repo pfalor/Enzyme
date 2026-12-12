@@ -125,18 +125,15 @@ public:
     }
   }
 
-  /// Return true if any element locally present in this scope or an
-  /// intermediate ancestor (excluding the root scope) and currently in this set
-  /// satisfies Pred. Runs in O(depth * |Local|) and returns false immediately
-  /// on the root scope.
+  /// Returns true if \p P holds for any element of this set that is held by
+  /// this scope or an ancestor other than the root scope, i.e. for any element
+  /// this scope may have in addition to the root. Costs the number of such
+  /// elements, and nothing for the root scope itself.
   template <typename Pred> bool anyAddedSinceRoot(Pred &&P) const {
-    for (const ScopedPtrSet *Cur = this; Cur && Cur->Parent;
-         Cur = Cur->Parent) {
-      for (T Val : Cur->Local) {
+    for (const ScopedPtrSet *Cur = this; Cur->Parent; Cur = Cur->Parent)
+      for (T Val : Cur->Local)
         if (count(Val) && P(Val))
           return true;
-      }
-    }
     return false;
   }
 };

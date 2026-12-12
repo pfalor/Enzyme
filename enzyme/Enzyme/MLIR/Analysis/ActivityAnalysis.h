@@ -101,26 +101,34 @@ private:
   /// activity.
   llvm::SmallPtrSet<Value, 1> DeducingPointers;
 
-  /// Root analyzer owning shared witness caches.
-  ActivityAnalyzer *const Root = nullptr;
+  /// The analyzer this one was (transitively) created from to test an
+  /// inductive hypothesis, or itself.
+  ActivityAnalyzer *const root;
 
-  /// Witness forest on the root analyzer for isValueInactiveFromUsers with
-  /// UseActivity::None and FoundInst == nullptr. Every value v in
-  /// ActiveUserOrder has a pure path (no AllocaSet, Store/Memcpy/Memmove/Call,
-  /// or ConstantOperations-gated steps) to an active sink along which
-  /// ActiveUserOrder strictly decreases toward 0, and every op on such a path
-  /// whose step depends on !ConstantOperations.count(op) has
-  /// ActiveUserOpMinOrder[op] <= ActiveUserOrder[v].
-  DenseMap<Value, uint32_t> ActiveUserOrder;
-  DenseMap<Operation *, uint32_t> ActiveUserOpMinOrder;
-  uint32_t NextActiveUserOrder = 1;
+  /// Record of the values that isValueInactiveFromUsers(v, UseActivity::None)
+  /// found to have an active use, kept on the root analyzer and shared with
+  /// the hypotheses created from it.
+  ///
+  /// When a search finds an active use, the values on the path it took there
+  /// are appended to activeUses, each after the values that follow it on its
+  /// path, together with the user the path leaves it through if the search
+  /// only continues past that user while it is not in ConstantOperations (null
+  /// otherwise). activeUsePos maps a value to its 1-based position and
+  /// activeUseOpPos such a user to the first position recorded with it. The
+  /// path of a value thus only relies on users whose position is at most its
+  /// own, so when an operation becomes constant only the values from its
+  /// position on are in doubt:
+  ///   - once the root adds it to ConstantOperations, they are dropped
+  ///     (InsertConstantOperation);
+  ///   - a hypothesis that assumes it constant ignores them (activeUseLimit).
+  SmallVector<std::pair<Value, Operation *>, 0> activeUses;
+  DenseMap<Value, unsigned> activeUsePos;
+  DenseMap<Operation *, unsigned> activeUseOpPos;
 
-  bool isWitnessValidForOrder(uint32_t ord) const {
-    return !ConstantOperations.anyAddedSinceRoot([&](Operation *op) {
-      auto it = Root->ActiveUserOpMinOrder.find(op);
-      return it != Root->ActiveUserOpMinOrder.end() && it->second <= ord;
-    });
-  }
+  /// The position in the root's activeUses below which the recorded values
+  /// have an active use for this analyzer too, or 0 if it does not use the
+  /// record.
+  unsigned activeUseLimit() const;
 
 public:
   /// Construct the analyzer from the a previous set of constant and active
@@ -138,7 +146,7 @@ public:
       : notForAnalysis(notForAnalysis_), readOnlyCache(readOnlyCache_),
         ActiveReturns(ActiveReturns), directions(UP | DOWN),
         ConstantValues(ConstantValues.begin(), ConstantValues.end()),
-        ActiveValues(ActiveValues.begin(), ActiveValues.end()), Root(this) {}
+        ActiveValues(ActiveValues.begin(), ActiveValues.end()), root(this) {}
 
   /// Return whether this operation is known not to propagate adjoints
   /// Note that operations could return an active pointer, but
@@ -169,7 +177,7 @@ private:
         directions(directions), ConstantOperations(Other.ConstantOperations),
         ActiveOperations(Other.ActiveOperations),
         ConstantValues(Other.ConstantValues), ActiveValues(Other.ActiveValues),
-        Root(Other.Root) {
+        root(Other.root) {
     // DeducingPointers(Other.DeducingPointers) {
     assert(directions != 0);
     assert((directions & Other.directions) == directions);
