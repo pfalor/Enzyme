@@ -134,6 +134,13 @@ public:
 
   bool isComplete;
 
+  //! Exact Enzyme TypeTree for each leaf field of a by-value `tapeType`,
+  //! populated when every slot has a known type. Used when coalescing
+  //! mutually exclusive tape slots so slots with conflicting Enzyme types are
+  //! never merged (which would fail nested-AD type analysis under strict
+  //! aliasing).
+  llvm::SmallVector<TypeTree, 4> tapeSlotTypes;
+
   AugmentedReturn(
       llvm::Function *fn, llvm::Type *tapeType,
       std::map<std::pair<llvm::Instruction *, CacheType>, int> tapeIndices,

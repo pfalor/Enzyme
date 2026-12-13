@@ -123,6 +123,10 @@ cl::opt<bool> EnzymeAssumeUnknownNoFree(
     "enzyme-assume-unknown-nofree", cl::init(false), cl::Hidden,
     cl::desc("Assume unknown instructions are nofree as needed"));
 
+cl::opt<bool>
+    EnzymeCoalesceTape("enzyme-coalesce-tape", cl::init(true), cl::Hidden,
+                       cl::desc("Coalesce mutually exclusive tape slots"));
+
 LLVMValueRef (*EnzymeFixupReturn)(LLVMBuilderRef, LLVMValueRef) = nullptr;
 }
 
@@ -2132,6 +2136,308 @@ void restoreCache(
   }
 }
 
+namespace {
+
+enum class TapeSlotTypeKind { Unknown, Value, SubcallTape };
+
+struct TapeSlotTypeInfo {
+  TapeSlotTypeKind kind = TapeSlotTypeKind::Unknown;
+  unsigned loopDepth = 0;
+  Type *elemTy = nullptr;
+  TypeTree tt;
+  const AugmentedReturn *subAug = nullptr;
+};
+
+struct CoalescedSlotMember {
+  const BasicBlock *BB;
+  unsigned origIdx;
+};
+
+static bool hasKnownPointee(const TypeTree &TT) {
+  for (const auto &pair : TT.getMapping()) {
+    if (pair.first.size() > 1 && pair.second != BaseType::Pointer)
+      return true;
+  }
+  return false;
+}
+
+static unsigned maxTypeTreeDepth(const TypeTree &TT) {
+  unsigned maxDepth = 0;
+  for (const auto &pair : TT.getMapping())
+    maxDepth = std::max<unsigned>(maxDepth, pair.first.size());
+  return maxDepth;
+}
+
+static TapeSlotTypeInfo computeTapeSlotTypeInfo(Value *V, Instruction *origInst,
+                                                CacheType cacheType,
+                                                unsigned loopDepth,
+                                                const GradientUtils *gutils,
+                                                const AugmentedReturn &augRet) {
+  TapeSlotTypeInfo info;
+  if (isa<UndefValue>(V))
+    return info;
+  Type *Ty = V->getType();
+
+  if (cacheType == CacheType::Tape) {
+    if (loopDepth != 0)
+      return info;
+    if (auto *origCall = dyn_cast_or_null<CallInst>(origInst)) {
+      auto it = augRet.subaugmentations.find(origCall);
+      if (it != augRet.subaugmentations.end() && it->second) {
+        info.kind = TapeSlotTypeKind::SubcallTape;
+        info.subAug = it->second;
+        return info;
+      }
+    }
+    if (Ty->isIntegerTy(1)) {
+      info.kind = TapeSlotTypeKind::Value;
+      info.elemTy = Ty;
+      info.tt = TypeTree(BaseType::Integer).Only(-1, nullptr);
+      return info;
+    }
+    if (Ty->isFloatingPointTy()) {
+      info.kind = TapeSlotTypeKind::Value;
+      info.elemTy = Ty;
+      info.tt = TypeTree(ConcreteType(Ty)).Only(-1, nullptr);
+      return info;
+    }
+    return info;
+  }
+
+  if (!origInst)
+    return info;
+
+  Type *origTy = origInst->getType();
+  if (loopDepth == 0 && Ty != origTy)
+    return info;
+
+  TypeTree origTT = gutils->TR.queryOrTrueType(origInst);
+  if (!origTT.isKnown() && origTy->isIntegerTy(1))
+    origTT = TypeTree(BaseType::Integer).Only(-1, nullptr);
+  if (!origTT.isKnown())
+    return info;
+
+  if (origTy->isPointerTy()) {
+    if (!hasKnownPointee(origTT))
+      return info;
+  } else if (!origTy->isIntOrIntVectorTy() && !origTy->isFPOrFPVectorTy()) {
+    return info;
+  }
+
+  info.kind = TapeSlotTypeKind::Value;
+  info.loopDepth = loopDepth;
+  info.elemTy = origTy;
+  info.tt = std::move(origTT);
+  return info;
+}
+
+static bool tapeSlotTypesCompatible(const TapeSlotTypeInfo &A,
+                                    const TapeSlotTypeInfo &B) {
+  if (A.kind == TapeSlotTypeKind::Unknown || A.kind != B.kind)
+    return false;
+  if (A.kind == TapeSlotTypeKind::SubcallTape) {
+    if (A.subAug == B.subAug)
+      return true;
+    return A.subAug && B.subAug && A.subAug->tapeType == B.subAug->tapeType &&
+           !A.subAug->tapeSlotTypes.empty() &&
+           A.subAug->tapeSlotTypes == B.subAug->tapeSlotTypes;
+  }
+  return A.loopDepth == B.loopDepth && A.elemTy == B.elemTy && A.tt == B.tt;
+}
+
+static const SmallPtrSetImpl<const BasicBlock *> &getReachableBlocks(
+    const BasicBlock *BB,
+    DenseMap<const BasicBlock *, SmallPtrSet<const BasicBlock *, 16>> &cache) {
+  auto [it, inserted] = cache.try_emplace(BB);
+  if (!inserted)
+    return it->second;
+  SmallVector<const BasicBlock *, 16> worklist;
+  for (const BasicBlock *succ : successors(BB)) {
+    if (it->second.insert(succ).second)
+      worklist.push_back(succ);
+  }
+  while (!worklist.empty()) {
+    const BasicBlock *cur = worklist.pop_back_val();
+    for (const BasicBlock *succ : successors(cur)) {
+      if (it->second.insert(succ).second)
+        worklist.push_back(succ);
+    }
+  }
+  return it->second;
+}
+
+/// Coalesce tape slots whose values are identical or defined in mutually
+/// unreachable non-loop basic blocks of the augmented primal function and have
+/// compatible Enzyme types. Because no single execution can visit two mutually
+/// unreachable blocks, at most one value in each coalesced slot is written in
+/// the forward pass and read/freed in the reverse pass.
+static bool coalesceTapeSlots(Function *nf, const GradientUtils *gutils,
+                              AugmentedReturn &augRet,
+                              SmallVectorImpl<Type *> &MallocTypes, bool omp,
+                              SmallVectorImpl<unsigned> &slotMap,
+                              SmallVectorImpl<bool> &skipStore,
+                              SmallVectorImpl<TapeSlotTypeInfo> &slotInfos,
+                              SmallVectorImpl<unsigned> &slotRepresentative) {
+  auto tapeVals = gutils->getTapeValues();
+  slotMap.resize(tapeVals.size());
+  skipStore.assign(tapeVals.size(), false);
+  slotRepresentative.resize(tapeVals.size());
+  for (unsigned idx = 0; idx < tapeVals.size(); ++idx) {
+    slotMap[idx] = idx;
+    slotRepresentative[idx] = idx;
+  }
+
+  if (MallocTypes.empty())
+    return false;
+
+  SmallVector<std::pair<Instruction *, CacheType>, 4> slotOrigin(
+      tapeVals.size(), {nullptr, CacheType::Self});
+  for (const auto &entry : augRet.tapeIndices) {
+    if (entry.second >= 0 && (size_t)entry.second < tapeVals.size())
+      slotOrigin[entry.second] = entry.first;
+  }
+
+  DenseMap<const Value *, unsigned> loopCacheDepth;
+  for (const auto &entry : gutils->getScopeAllocs()) {
+    if (entry.second.empty())
+      continue;
+    unsigned depth = entry.second.size();
+    Value *outerAlloc = entry.second[0];
+    loopCacheDepth[outerAlloc] = depth;
+    for (User *U : outerAlloc->users()) {
+      if (isa<CastInst>(U))
+        loopCacheDepth[U] = depth;
+    }
+  }
+
+  slotInfos.reserve(tapeVals.size());
+  for (unsigned idx = 0; idx < tapeVals.size(); ++idx) {
+    auto [origInst, cacheType] = slotOrigin[idx];
+    unsigned depth = loopCacheDepth.lookup(tapeVals[idx]);
+    slotInfos.push_back(computeTapeSlotTypeInfo(
+        tapeVals[idx], origInst, cacheType, depth, gutils, augRet));
+  }
+
+  if (MallocTypes.size() <= 1 || omp)
+    return false;
+
+  const BasicBlock *entryBB = &nf->getEntryBlock();
+  DenseMap<const BasicBlock *, SmallPtrSet<const BasicBlock *, 16>>
+      reachableFrom;
+  SmallVector<Type *, 4> CoalescedTypes;
+  SmallVector<unsigned, 4> CoalescedReps;
+  SmallVector<SmallVector<CoalescedSlotMember, 4>, 4> slotMembers;
+  DenseMap<Type *, SmallVector<unsigned, 4>> slotsByType;
+  DenseMap<const Value *, unsigned> valToSlot;
+
+  for (unsigned idx = 0; idx < tapeVals.size(); ++idx) {
+    Value *V = tapeVals[idx];
+    Type *Ty = V->getType();
+
+    if (!isa<UndefValue>(V)) {
+      auto dupIt = valToSlot.find(V);
+      if (dupIt != valToSlot.end()) {
+        slotMap[idx] = dupIt->second;
+        skipStore[idx] = true;
+        continue;
+      }
+    }
+
+    const BasicBlock *BB = nullptr;
+    bool inLoop = true;
+    if (auto *I = dyn_cast<Instruction>(V)) {
+      BB = I->getParent();
+      inLoop =
+          (BB == entryBB) || getReachableBlocks(BB, reachableFrom).count(BB);
+    }
+
+    bool canCoalesce =
+        !inLoop && BB && slotInfos[idx].kind != TapeSlotTypeKind::Unknown;
+    unsigned chosen = CoalescedTypes.size();
+    if (canCoalesce) {
+      for (unsigned cand : slotsByType[Ty]) {
+        if (!tapeSlotTypesCompatible(slotInfos[idx],
+                                     slotInfos[slotMembers[cand][0].origIdx]))
+          continue;
+        bool compatible = true;
+        for (const auto &M : slotMembers[cand]) {
+          if (BB == M.BB || getReachableBlocks(BB, reachableFrom).count(M.BB) ||
+              getReachableBlocks(M.BB, reachableFrom).count(BB)) {
+            compatible = false;
+            break;
+          }
+        }
+        if (compatible) {
+          chosen = cand;
+          break;
+        }
+      }
+    }
+
+    if (chosen == CoalescedTypes.size()) {
+      CoalescedTypes.push_back(Ty);
+      CoalescedReps.push_back(idx);
+      slotMembers.emplace_back();
+      if (canCoalesce)
+        slotsByType[Ty].push_back(chosen);
+    }
+    slotMap[idx] = chosen;
+    if (!isa<UndefValue>(V))
+      valToSlot[V] = chosen;
+    if (canCoalesce)
+      slotMembers[chosen].push_back({BB, idx});
+  }
+
+  if (CoalescedTypes.size() >= MallocTypes.size())
+    return false;
+
+  MallocTypes = std::move(CoalescedTypes);
+  slotRepresentative.assign(CoalescedReps.begin(), CoalescedReps.end());
+  for (auto &entry : augRet.tapeIndices) {
+    if (entry.second >= 0)
+      entry.second = slotMap[entry.second];
+  }
+  return true;
+}
+
+/// Record exact leaf TypeTrees for a by-value tape so callers can safely
+/// coalesce subcall tapes from different specializations with matching layouts.
+static void recordTapeSlotTypes(AugmentedReturn &augRet,
+                                ArrayRef<Type *> MallocTypes,
+                                ArrayRef<TapeSlotTypeInfo> slotInfos,
+                                ArrayRef<unsigned> slotRepresentative) {
+  if (MallocTypes.empty())
+    return;
+  SmallVector<TypeTree, 4> flattenedTypes;
+  for (unsigned s = 0; s < MallocTypes.size(); ++s) {
+    const TapeSlotTypeInfo &info = slotInfos[slotRepresentative[s]];
+    if (info.kind == TapeSlotTypeKind::Value) {
+      if (info.loopDepth > 0) {
+        if (maxTypeTreeDepth(info.tt) + info.loopDepth > EnzymeMaxTypeDepth)
+          return;
+        TypeTree cacheTT = info.tt;
+        for (unsigned d = 0; d < info.loopDepth; ++d) {
+          TypeTree next = TypeTree(BaseType::Pointer).Only(-1, nullptr);
+          next |= cacheTT.Only(-1, nullptr);
+          cacheTT = std::move(next);
+        }
+        flattenedTypes.push_back(std::move(cacheTT));
+      } else {
+        flattenedTypes.push_back(info.tt);
+      }
+    } else if (info.kind == TapeSlotTypeKind::SubcallTape && info.subAug &&
+               !info.subAug->tapeSlotTypes.empty()) {
+      flattenedTypes.append(info.subAug->tapeSlotTypes.begin(),
+                            info.subAug->tapeSlotTypes.end());
+    } else {
+      return;
+    }
+  }
+  augRet.tapeSlotTypes = std::move(flattenedTypes);
+}
+
+} // namespace
+
 //! return structtype if recursive function
 const AugmentedReturn &EnzymeLogic::CreateAugmentedPrimal(
     RequestContext context, Function *todiff, DIFFE_TYPE retType,
@@ -2891,9 +3197,22 @@ const AugmentedReturn &EnzymeLogic::CreateAugmentedPrimal(
   if (!nonRecursiveUse)
     MallocTypes.clear();
 
+  auto &augRet = AugmentedCachedFunctions.find(tup)->second;
+  SmallVector<unsigned, 4> slotMap;
+  SmallVector<bool, 4> skipStore;
+  SmallVector<TapeSlotTypeInfo, 4> slotInfos;
+  SmallVector<unsigned, 4> slotRepresentative;
+  bool coalesced = false;
+  if (EnzymeCoalesceTape)
+    coalesced = coalesceTapeSlots(nf, gutils, augRet, MallocTypes, omp, slotMap,
+                                  skipStore, slotInfos, slotRepresentative);
+
   Type *tapeType = StructType::get(nf->getContext(), MallocTypes);
 
-  bool removeTapeStruct = MallocTypes.size() == 1;
+  // Do not unwrap a single-element struct tape when multiple tape entries were
+  // coalesced into slot 0: each entry needs its own extractvalue instruction
+  // in the consumer pass so newToOriginalFn remains one-to-one.
+  bool removeTapeStruct = MallocTypes.size() == 1 && !coalesced;
   if (removeTapeStruct) {
     tapeType = MallocTypes[0];
 
@@ -2911,6 +3230,9 @@ const AugmentedReturn &EnzymeLogic::CreateAugmentedPrimal(
       AugmentedCachedFunctions.find(tup)->second.fn->getNumUses() > 0 ||
       forceAnonymousTape || (!omp && isLargeTapeType(tapeType));
   bool noTape = MallocTypes.size() == 0 && !forceAnonymousTape;
+
+  if (EnzymeCoalesceTape && !recursive && !omp)
+    recordTapeSlotTypes(augRet, MallocTypes, slotInfos, slotRepresentative);
 
   StructType *sty = cast<StructType>(gutils->newFunc->getReturnType());
   SmallVector<Type *, 4> RetTypes(sty->elements().begin(),
@@ -3121,7 +3443,7 @@ const AugmentedReturn &EnzymeLogic::CreateAugmentedPrimal(
 
     unsigned i = 0;
     for (auto v : gutils->getTapeValues()) {
-      if (!isa<UndefValue>(v)) {
+      if (!isa<UndefValue>(v) && (skipStore.empty() || !skipStore[i])) {
         if (!isa<Instruction>(VMap[v])) {
           llvm::errs() << " non constant for vmap[v=" << *v
                        << " ]= " << *VMap[v] << "\n";
@@ -3130,7 +3452,8 @@ const AugmentedReturn &EnzymeLogic::CreateAugmentedPrimal(
         IRBuilder<> ib(inst->getNextNode());
         if (isa<PHINode>(inst))
           ib.SetInsertPoint(getFirstNonPHI(inst->getParent()));
-        Value *Idxs[] = {ib.getInt32(0), ib.getInt32(i)};
+        unsigned slot = slotMap.empty() ? i : slotMap[i];
+        Value *Idxs[] = {ib.getInt32(0), ib.getInt32(slot)};
         Value *gep = tapeMemory;
         if (!removeTapeStruct) {
           gep = ib.CreateInBoundsGEP(tapeType, tapeMemory, Idxs, "");

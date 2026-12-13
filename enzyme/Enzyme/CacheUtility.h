@@ -370,6 +370,12 @@ protected:
                                     llvm::Value *cptr, llvm::Value *cache);
 
 public:
+  const std::map<llvm::AllocaInst *,
+                 llvm::SmallVector<llvm::AssertingVH<llvm::CallInst>, 4>> &
+  getScopeAllocs() const {
+    return scopeAllocs;
+  }
+
   /// Create a cache of Type T at the given LimitContext. If allocateInternal is
   /// set this will allocate the requesite memory. If extraSize is set,
   /// allocations will be a factor of extraSize larger
