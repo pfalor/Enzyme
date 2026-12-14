@@ -152,7 +152,8 @@ void emit_handleBLAS(ArrayRef<TGPattern> blasPatterns, raw_ostream &os) {
          << "        return false;\n";
     } else {
       os << "      result = handle_" << name
-         << "(blas, call, called, overwritten_args, fpType);\n";
+         << "(blas, call, called, overwritten_args, fpType);                 "
+            "\n";
     }
     first = false;
   }
@@ -1549,7 +1550,7 @@ void rev_call_args(bool forward, Twine argName, const TGPattern &pattern,
     n = 2;
   if (func == "trmv" || func == "trtrs")
     n = 3;
-  if (func == "trmm" || func == "trsm")
+  if (func == "trmm" || func == "trmm_oop" || func == "trsm")
     n = 4;
   if (n != 0) {
     os << "    auto tmpF_" << func
@@ -1835,8 +1836,10 @@ void emit_dag(bool forward, Twine resultVarName, const DagInit *ruleDag,
     os << "    llvm::FunctionType *FT" << dfnc_name << " = FunctionType::get("
        << "cublasv2 ? cublas_retty : " << dfnc_ret_ty << ", tys, false);\n";
 
+    std::string emit_dfnc_name =
+        (dfnc_name == "trmm_oop") ? "trmm" : dfnc_name.str();
     os << "    auto str_" << dfnc_name << " = blas.prefix + blas.floatType + \""
-       << dfnc_name << "\" + ";
+       << emit_dfnc_name << "\" + ";
     if (dfnc_name == "copy")
       os << "(cublasv2 ? \"\" : blas.suffix);\n";
     else
@@ -2071,7 +2074,8 @@ void emit_dag(bool forward, Twine resultVarName, const DagInit *ruleDag,
           "blasIntType, type_vec_like, charLenTy, ArrayRef<Value *>("
        << argPrefix
        << "), Defs, byRef, byRefFloat, cblas, cublas, cublasv2, julia_decl, "
-          "cublas_retty);\n";
+          "cublas_retty, /*accumulate=*/"
+       << (Def->getValueAsBit("accumulate") ? "true" : "false") << ");\n";
     if (!forward && !runtimeChecked)
       emit_runtime_continue(ruleDag, argName, "        ", "Builder2", false,
                             os);
@@ -2160,6 +2164,19 @@ void emit_dag(bool forward, Twine resultVarName, const DagInit *ruleDag,
     os << "          auto CI = cast<ConstantInt>(first_use_"
        << Def->getValueAsString("var") << ");\n";
     os << "        if (CI->isOne()) {\n";
+    emit_dag(forward, resultVarName, cast<DagInit>(ruleDag->getArg(0)),
+             argName + "_" + std::to_string(0), os, argName, actArg, pattern,
+             runtimeChecked, vars);
+    os << "        }\n";
+    os << "        }\n";
+    return;
+  }
+  if (Def->getName() == "IfNotFirstUse" || Def->isSubClassOf("IfNotFirstUse")) {
+    os << "        {\n";
+    os << "      // IfNotFirstUse\n";
+    os << "          auto CI = cast<ConstantInt>(first_use_"
+       << Def->getValueAsString("var") << ");\n";
+    os << "        if (CI->isZero()) {\n";
     emit_dag(forward, resultVarName, cast<DagInit>(ruleDag->getArg(0)),
              argName + "_" + std::to_string(0), os, argName, actArg, pattern,
              runtimeChecked, vars);

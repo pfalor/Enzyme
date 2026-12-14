@@ -32,7 +32,8 @@ inline void collectForwardUnits(const llvm::DagInit *dag,
   }
   if (Def->isSubClassOf("Seq") || Def->isSubClassOf("FAdd") ||
       Def->isSubClassOf("AfterPrimal") || Def->getName() == "FirstUse" ||
-      Def->isSubClassOf("FirstUse")) {
+      Def->isSubClassOf("FirstUse") || Def->getName() == "IfNotFirstUse" ||
+      Def->isSubClassOf("IfNotFirstUse")) {
     for (size_t i = 0; i < dag->getNumArgs(); i++) {
       if (auto *subDag = llvm::dyn_cast<llvm::DagInit>(dag->getArg(i)))
         collectForwardUnits(subDag, out, inheritedReq);
