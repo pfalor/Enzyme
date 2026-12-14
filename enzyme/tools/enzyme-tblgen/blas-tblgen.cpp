@@ -107,6 +107,25 @@ static void checkBlasCalls(const RecordKeeper &RK,
   }
 }
 
+static bool hasActiveRevRule(const TGPattern &pattern) {
+  for (Rule rule : pattern.getRules()) {
+    const auto ruleDag = rule.getRuleDag();
+    const auto Def = cast<DefInit>(ruleDag->getOperator())->getDef();
+    if (Def->getName() == "InactiveArgSpec" ||
+        Def->isSubClassOf("InactiveArgSpec"))
+      continue;
+    return true;
+  }
+  return false;
+}
+
+static bool hasActiveFwdRule(const TGPattern &pattern) {
+  const auto *duals = pattern.getDuals();
+  const auto *Def = cast<DefInit>(duals->getOperator())->getDef();
+  return !(Def->getName() == "InactiveArgSpec" ||
+           Def->isSubClassOf("InactiveArgSpec"));
+}
+
 // handleBLAS is called in the AdjointGenerator.h
 void emit_handleBLAS(ArrayRef<TGPattern> blasPatterns, raw_ostream &os) {
   os << "bool handleBLAS(llvm::CallInst &call, llvm::Function *called,"
@@ -117,23 +136,24 @@ void emit_handleBLAS(ArrayRef<TGPattern> blasPatterns, raw_ostream &os) {
      << "    Type *fpType = blas.fpType(call.getContext());                 \n";
   bool first = true;
   for (auto &&pattern : blasPatterns) {
-    bool hasActive = false;
-    for (Rule rule : pattern.getRules()) {
-      const auto ruleDag = rule.getRuleDag();
-      const auto Def = cast<DefInit>(ruleDag->getOperator())->getDef();
-      if (Def->getName() == "InactiveArgSpec" ||
-          Def->isSubClassOf("InactiveArgSpec"))
-        continue;
-      hasActive = true;
-      break;
-    }
-    if (!hasActive)
+    bool hasRev = hasActiveRevRule(pattern);
+    bool hasFwd = hasActiveFwdRule(pattern);
+    if (!hasRev && !hasFwd)
       continue;
     auto name = pattern.getName();
     os << "    " << ((first) ? "" : "} else ") << " if (blas.function == \""
-       << name << "\") {                           \n"
-       << "      result = handle_" << name
-       << "(blas, call, called, overwritten_args, fpType);                 \n";
+       << name << "\") {                           \n";
+    if (!hasRev) {
+      os << "      if (Mode == DerivativeMode::ForwardMode ||\n"
+         << "          Mode == DerivativeMode::ForwardModeSplit)\n"
+         << "        result = handle_" << name
+         << "(blas, call, called, overwritten_args, fpType);\n"
+         << "      else\n"
+         << "        return false;\n";
+    } else {
+      os << "      result = handle_" << name
+         << "(blas, call, called, overwritten_args, fpType);\n";
+    }
     first = false;
   }
   os << "    } else {                                                       \n"
@@ -1205,8 +1225,7 @@ void rev_call_arg(bool forward, const DagInit *ruleDag,
 
       std::string dfnc_ret_ty = get_blas_ret_ty(dfnc_name);
       os << "    llvm::FunctionType *FT" << dfnc_name << " = FunctionType::get("
-         << "cublasv2 ? Type::getVoidTy(fpType->getContext()) : " << dfnc_ret_ty
-         << ", tys, false);\n";
+         << "cublasv2 ? cublas_retty : " << dfnc_ret_ty << ", tys, false);\n";
 
       os << "    auto str_" << dfnc_name
          << " = blas.prefix + blas.floatType + \"" << dfnc_name;
@@ -1240,19 +1259,32 @@ void rev_call_arg(bool forward, const DagInit *ruleDag,
       return;
     }
     if (Def->getName() == "FirstUse" || Def->isSubClassOf("FirstUse")) {
+      auto var = Def->getValueAsString("var");
       os << "({";
+      os << "SmallVector<Value*, 1> vals;\n";
+      os << "if (auto *CI = dyn_cast<ConstantInt>(first_use_" << var
+         << ")) {\n";
+      os << "  if (CI->isOne()) {\n";
+      os << "    for (auto tmp : ";
+      rev_call_arg(forward, Dag, pattern, 0, os, vars);
+      os << " ) vals.push_back(tmp);\n";
+      os << "  } else {\n";
+      os << "    for (auto tmp : ";
+      rev_call_arg(forward, Dag, pattern, 1, os, vars);
+      os << " ) vals.push_back(tmp);\n";
+      os << "  }\n";
+      os << "} else {\n";
       for (size_t i = 0; i < Dag->getNumArgs(); i++) {
-        os << "SmallVector<Value*, 1> farg_" << i << ";\n";
-        os << " for (auto tmp : ";
+        os << "  SmallVector<Value*, 1> farg_" << i << ";\n";
+        os << "  for (auto tmp : ";
         rev_call_arg(forward, Dag, pattern, i, os, vars);
         os << " ) farg_" << i << ".push_back(tmp);\n";
       }
-      os << "SmallVector<Value*, 1> vals;\n";
-      os << "for (size_t i=0; i<farg_0.size(); i++) \n";
-      os << "  vals.push_back(CreateSelect(Builder2, first_use_"
-         << Def->getValueAsString("var") << ", farg_0[i], farg_1[i]));\n";
-      os << "first_use_" << Def->getValueAsString("var")
-         << " = Builder2.getFalse();\n";
+      os << "  for (size_t i=0; i<farg_0.size(); i++) \n";
+      os << "    vals.push_back(CreateSelect(Builder2, first_use_" << var
+         << ", farg_0[i], farg_1[i]));\n";
+      os << "}\n";
+      os << "first_use_" << var << " = Builder2.getFalse();\n";
 
       os << " vals; })";
       return;
@@ -1697,9 +1729,8 @@ void emit_tmp_creation(const Record *Def, raw_ostream &os, StringRef builder) {
      << "    }\n";
 }
 
-void if_rule_condition_inner(const TGPattern &pattern, const DagInit *ruleDag,
-                             StringRef name, StringRef tab, raw_ostream &os,
-                             llvm::StringSet<> &seen) {
+void collectShadows(const TGPattern &pattern, const DagInit *ruleDag,
+                    llvm::StringSet<> &seen) {
   auto opName = ruleDag->getOperator()->getAsString();
   auto Def = cast<DefInit>(ruleDag->getOperator())->getDef();
   if (opName == "Shadow" || Def->isSubClassOf("Shadow") ||
@@ -1715,10 +1746,16 @@ void if_rule_condition_inner(const TGPattern &pattern, const DagInit *ruleDag,
   for (size_t pos = 0; pos < ruleDag->getNumArgs();) {
     auto arg = ruleDag->getArg(pos);
     if (auto sub_Dag = dyn_cast<DagInit>(arg)) {
-      if_rule_condition_inner(pattern, sub_Dag, name, tab, os, seen);
+      collectShadows(pattern, sub_Dag, seen);
     }
     pos++;
   }
+}
+
+void if_rule_condition_inner(const TGPattern &pattern, const DagInit *ruleDag,
+                             StringRef name, StringRef tab, raw_ostream &os,
+                             llvm::StringSet<> &seen) {
+  collectShadows(pattern, ruleDag, seen);
 }
 
 // primal arguments are always available,
@@ -1796,8 +1833,7 @@ void emit_dag(bool forward, Twine resultVarName, const DagInit *ruleDag,
 
     std::string dfnc_ret_ty = get_blas_ret_ty(dfnc_name);
     os << "    llvm::FunctionType *FT" << dfnc_name << " = FunctionType::get("
-       << "cublasv2 ? Type::getVoidTy(fpType->getContext()) : " << dfnc_ret_ty
-       << ", tys, false);\n";
+       << "cublasv2 ? cublas_retty : " << dfnc_ret_ty << ", tys, false);\n";
 
     os << "    auto str_" << dfnc_name << " = blas.prefix + blas.floatType + \""
        << dfnc_name << "\" + ";
@@ -2552,17 +2588,7 @@ void emitBlasDerivatives(const RecordKeeper &RK, raw_ostream &os) {
      << "};\n";
 
   for (auto &&newPattern : newBlasPatterns) {
-    bool hasActive = false;
-    for (Rule rule : newPattern.getRules()) {
-      const auto ruleDag = rule.getRuleDag();
-      const auto Def = cast<DefInit>(ruleDag->getOperator())->getDef();
-      if (Def->getName() == "InactiveArgSpec" ||
-          Def->isSubClassOf("InactiveArgSpec"))
-        continue;
-      hasActive = true;
-      break;
-    }
-    if (!hasActive)
+    if (!hasActiveRevRule(newPattern) && !hasActiveFwdRule(newPattern))
       continue;
 
     emit_beginning(newPattern, os);
