@@ -175,6 +175,14 @@ class FirstUse<string var_> {
   string var = var_;
 }
 
+class AfterPrimal<string _tmp = ""> {
+  string unused = _tmp;
+}
+
+class GuardedSeq<list<string> _req = []> {
+  list<string> req = _req;
+}
+
 class use<string _name> {
   string name = _name;
 }
@@ -767,7 +775,21 @@ def trsm: CallBlasPattern<(Op $layout, $side, $uplo, $transa, $diag, $m, $n, $al
                     /* alpha */ (AssertingInactiveArg),
                     /* A     */ (AssertingInactiveArg),
                     /* B     */ (AssertingInactiveArg),
-                  ]
+                  ],
+                  // FWD: dX = op(A) \ (alpha * dB + dalpha * B - op(tri(dA)) * X)
+                  // (and right-divided for side 'R').
+                  (Seq<[], ["scaled"], 1>
+                    (MatAxpby<""> $layout, $m, $n, (Shadow $alpha), $B, $ldb, (FirstUse<"scaled"> $alpha, $alpha), (Shadow $B)),
+                    (FirstUse<"scaled">
+                      (GuardedSeq<["A", "B"]>
+                        (MatAxpby<""> $layout, $m, $n, Constant<"0.0">, (Shadow $B), (FirstUse<"scaled"> $alpha, $alpha), (Shadow $B))
+                      )
+                    ),
+                    (AfterPrimal<"">
+                      (TriMatMulAdd<""> $layout, $side, $uplo, $transa, $diag, $m, $n, Constant<"-1.0">, (Shadow $A), $B, $ldb, (Shadow $B)),
+                      (BlasCall<"trsm"> $layout, $side, $uplo, $transa, $diag, $m, $n, (FirstUse<"scaled"> $alpha, Constant<"1.0">), $A, $lda, (Shadow $B))
+                    )
+                  )
                   >;
 
 def uplo_to_normal : IntMatchers<

@@ -2167,6 +2167,46 @@ void emit_dag(bool forward, Twine resultVarName, const DagInit *ruleDag,
     os << "        }\n";
     return;
   }
+  if (Def->isSubClassOf("AfterPrimal")) {
+    assert(forward && "AfterPrimal is only supported in forward mode");
+    os << "        {\n";
+    os << "      // AfterPrimal\n";
+    os << "      auto savedIP = Builder2.saveIP();\n";
+    os << "      Builder2.SetInsertPoint(gutils->getNewFromOriginal(&call)->"
+          "getNextNode());\n";
+    for (size_t i = 0; i < ruleDag->getNumArgs(); i++) {
+      emit_dag(forward,
+               i == ruleDag->getNumArgs() - 1 ? resultVarName : llvm::Twine(),
+               cast<DagInit>(ruleDag->getArg(i)),
+               argName + "_after_" + std::to_string(i), os, argName, actArg,
+               pattern, runtimeChecked, vars);
+    }
+    os << "      Builder2.restoreIP(savedIP);\n";
+    os << "        }\n";
+    return;
+  }
+  if (Def->isSubClassOf("GuardedSeq")) {
+    assert(forward && "GuardedSeq is only supported in forward mode");
+    auto req = Def->getValueAsListOfStrings("req");
+    os << "        if (";
+    for (size_t i = 0; i < req.size(); i++) {
+      if (i > 0)
+        os << " && ";
+      os << "d_" << req[i];
+    }
+    if (req.empty())
+      os << "true";
+    os << ") {\n";
+    for (size_t i = 0; i < ruleDag->getNumArgs(); i++) {
+      emit_dag(forward,
+               i == ruleDag->getNumArgs() - 1 ? resultVarName : llvm::Twine(),
+               cast<DagInit>(ruleDag->getArg(i)),
+               argName + "_g_" + std::to_string(i), os, argName, actArg,
+               pattern, runtimeChecked, vars);
+    }
+    os << "        }\n";
+    return;
+  }
 
   if (Def->isSubClassOf("FAdd")) {
     assert(forward);
