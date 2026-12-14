@@ -2018,6 +2018,68 @@ void emit_dag(bool forward, Twine resultVarName, const DagInit *ruleDag,
     os << "        }\n";
     return;
   }
+  if (Def->isSubClassOf("MatAxpby")) {
+    if (forward)
+      emit_if_rule_condition(pattern, ruleDag, "", "      ", os);
+    os << "        {\n";
+    os << "      // MatAxpby\n";
+    if (!forward && !runtimeChecked)
+      emit_runtime_condition(ruleDag, argName, "        ", "Builder2", false,
+                             os);
+    rev_call_args(forward, argPrefix, pattern, ruleDag, os, "", ArgType::len,
+                  vars);
+    os << "        const auto Defs = gutils->getInvertedBundles(&call, {"
+       << ValueType_helper(pattern, actArg, ruleDag)
+       << "}, Builder2, /* lookup */ " << (!forward) << ");\n";
+    os << "        callMatAxpby(Builder2, *gutils->oldFunc->getParent(), blas, "
+          "called->getName(), fpType, intType, blasFPType, blasIntType, "
+          "type_vec_like, ArrayRef<Value *>("
+       << argPrefix
+       << "), Defs, byRef, byRefFloat, cblas, cublas, cublasv2, julia_decl, "
+          "cublas_retty);\n";
+    if (!forward && !runtimeChecked)
+      emit_runtime_continue(ruleDag, argName, "        ", "Builder2", false,
+                            os);
+    os << "        }\n";
+    if (forward)
+      os << "        }\n";
+    return;
+  }
+  if (Def->isSubClassOf("TriMatMulAdd")) {
+    if (forward)
+      emit_if_rule_condition(pattern, ruleDag, "", "      ", os);
+    os << "        {\n";
+    os << "      // TriMatMulAdd\n";
+    if (!forward && !runtimeChecked)
+      emit_runtime_condition(ruleDag, argName, "        ", "Builder2", false,
+                             os);
+    rev_call_args(forward, argPrefix, pattern, ruleDag, os, "", ArgType::len,
+                  vars);
+    os << "        const auto Defs = gutils->getInvertedBundles(&call, {"
+       << ValueType_helper(pattern, actArg, ruleDag)
+       << "}, Builder2, /* lookup */ " << (!forward) << ");\n";
+    size_t baseFortranArgs =
+        pattern.getArgNames().size() - (pattern.isBLASLevel2or3() ? 1 : 0);
+    os << "        Type *charLenTy = intType;\n"
+       << "        if (byRef && called && "
+          "called->getFunctionType()->getNumParams() > "
+       << baseFortranArgs << ")\n"
+       << "          charLenTy = called->getFunctionType()->getParamType("
+          "called->getFunctionType()->getNumParams() - 1);\n";
+    os << "        callTriMatMulAdd(Builder2, *gutils->oldFunc->getParent(), "
+          "blas, called->getName(), fpType, intType, blasCharType, blasFPType, "
+          "blasIntType, type_vec_like, charLenTy, ArrayRef<Value *>("
+       << argPrefix
+       << "), Defs, byRef, byRefFloat, cblas, cublas, cublasv2, julia_decl, "
+          "cublas_retty);\n";
+    if (!forward && !runtimeChecked)
+      emit_runtime_continue(ruleDag, argName, "        ", "Builder2", false,
+                            os);
+    os << "        }\n";
+    if (forward)
+      os << "        }\n";
+    return;
+  }
   if (Def->isSubClassOf("TriVecMulAdd")) {
     if (forward)
       emit_if_rule_condition(pattern, ruleDag, "", "      ", os);

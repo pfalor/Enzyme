@@ -2026,6 +2026,20 @@ static CallInst *emitBlasHelperCall(IRBuilder<> &B, Module &M, BlasInfo blas,
   return CI;
 }
 
+static Value *isBlasFPZero(IRBuilder<> &B, Type *fpType, Value *val) {
+  if (auto *VT = dyn_cast<FixedVectorType>(fpType)) {
+    assert(VT->getNumElements() == 2 && "expected 2-element complex vector");
+    Type *elemTy = VT->getElementType();
+    Value *fpZero = ConstantFP::get(elemTy, 0.0);
+    Value *re = B.CreateExtractElement(val, uint64_t(0));
+    Value *im = B.CreateExtractElement(val, uint64_t(1));
+    Value *reZero = B.CreateFCmpOEQ(re, fpZero);
+    Value *imZero = B.CreateFCmpOEQ(im, fpZero);
+    return B.CreateAnd(reZero, imZero);
+  }
+  return B.CreateFCmpOEQ(val, ConstantFP::get(fpType, 0.0));
+}
+
 struct BlasTmpBuf {
   Value *rawPtr = nullptr;
   Value *blasPtr = nullptr;
@@ -2103,6 +2117,476 @@ static Value *makeNonUnitDiagArg(IRBuilder<> &B, IRBuilder<> &AllocaB,
   if (diagTy->isIntegerTy(32))
     return ConstantInt::get(diagTy, 131); // CblasNonUnit
   return ConstantInt::get(diagTy, 'N');
+}
+
+void callMatAxpby(IRBuilder<> &B, Module &M, BlasInfo blas,
+                  StringRef calledName, Type *fpType, IntegerType *intType,
+                  Type *blasFPType, Type *blasIntType, Type *typeVecLike,
+                  ArrayRef<Value *> args, ArrayRef<OperandBundleDef> bundles,
+                  bool byRef, bool byRefFloat, bool cblas, bool cublas,
+                  bool cublasv2, bool julia_decl, Type *cublasRetTy) {
+  const size_t off = (cblas || cublas) ? 1 : 0;
+  assert(args.size() == off + 8 &&
+         "MatAxpby expects [layout/handle,] m, n, alpha, X, ldx, beta, Y, ldy");
+
+  SmallVector<Type *, 12> paramTys;
+  for (Value *arg : args)
+    paramTys.push_back(arg->getType());
+
+  std::string fncName = makeBlasHelperName(
+      "__enzyme_mat_axpby", blas, calledName, intType, nullptr, paramTys, byRef,
+      byRefFloat, cblas, cublas, cublasv2, julia_decl);
+
+  FunctionType *FT = FunctionType::get(B.getVoidTy(), paramTys, false);
+  FunctionCallee F0 = M.getOrInsertFunction(fncName, FT);
+  CallInst *C = B.CreateCall(F0, args, bundles);
+  Function *F = getFunctionFromCall(C);
+  assert(F && "expected direct BLAS helper function");
+  if (!F->empty())
+    return;
+
+  F->setLinkage(Function::LinkageTypes::InternalLinkage);
+  if (!cublas && !julia_decl) {
+#if LLVM_VERSION_MAJOR >= 16
+    F->setOnlyAccessesArgMemory();
+#else
+    F->addFnAttr(Attribute::ArgMemOnly);
+#endif
+  }
+  F->addFnAttr(Attribute::NoUnwind);
+  F->addFnAttr(Attribute::AlwaysInline);
+
+  LLVMContext &Ctx = M.getContext();
+  BasicBlock *entry = BasicBlock::Create(Ctx, "entry", F);
+  BasicBlock *dispatchBB = BasicBlock::Create(Ctx, "dispatch", F);
+  BasicBlock *fastBB = BasicBlock::Create(Ctx, "fast", F);
+  BasicBlock *fastAxpyBB = BasicBlock::Create(Ctx, "fast.axpy", F);
+  BasicBlock *loopPreheader = BasicBlock::Create(Ctx, "loop.preheader", F);
+  BasicBlock *loopBB = BasicBlock::Create(Ctx, "loop", F);
+  BasicBlock *loopAxpyBB = BasicBlock::Create(Ctx, "loop.axpy", F);
+  BasicBlock *loopLatchBB = BasicBlock::Create(Ctx, "loop.latch", F);
+  BasicBlock *end = BasicBlock::Create(Ctx, "exit", F);
+
+  Argument *argLayout = cblas ? F->getArg(0) : nullptr;
+  Argument *argM = F->getArg(off + 0);
+  Argument *argN = F->getArg(off + 1);
+  Argument *argAlpha = F->getArg(off + 2);
+  Argument *argX = F->getArg(off + 3);
+  Argument *argLdx = F->getArg(off + 4);
+  Argument *argBeta = F->getArg(off + 5);
+  Argument *argY = F->getArg(off + 6);
+  Argument *argLdy = F->getArg(off + 7);
+  argM->setName("m");
+  argN->setName("n");
+  argAlpha->setName("alpha");
+  argX->setName("X");
+  argLdx->setName("ldx");
+  argBeta->setName("beta");
+  argY->setName("Y");
+  argLdy->setName("ldy");
+
+  Value *zero = ConstantInt::get(intType, 0);
+  Value *one = ConstantInt::get(intType, 1);
+
+  IRBuilder<> EB(entry);
+  Value *mVal = load_if_ref(EB, intType, argM, byRef);
+  Value *nVal = load_if_ref(EB, intType, argN, byRef);
+  Value *mEmpty = EB.CreateICmpSLE(mVal, zero);
+  Value *nEmpty = EB.CreateICmpSLE(nVal, zero);
+  Value *empty = EB.CreateOr(mEmpty, nEmpty);
+  EB.CreateCondBr(empty, end, dispatchBB);
+
+  IRBuilder<> AllocaB(&*entry->begin());
+
+  IRBuilder<> DB(dispatchBB);
+  Value *isRowMaj =
+      cblas ? DB.CreateICmpEQ(argLayout,
+                              ConstantInt::get(argLayout->getType(), 101))
+            : DB.getFalse();
+  Value *inner = DB.CreateSelect(isRowMaj, nVal, mVal, "inner");
+  Value *outer = DB.CreateSelect(isRowMaj, mVal, nVal, "outer");
+  Value *ldxVal = load_if_ref(DB, intType, argLdx, byRef);
+  Value *ldyVal = load_if_ref(DB, intType, argLdy, byRef);
+  Value *alphaVal = load_if_ref(DB, fpType, argAlpha, byRefFloat);
+  Value *alphaZero = isBlasFPZero(DB, fpType, alphaVal);
+  Value *blasOne = castToBlasType(
+      DB,
+      to_blas_callconv(DB, one, byRef, cublas, julia_decl ? intType : nullptr,
+                       AllocaB, "one"),
+      blasIntType);
+  Value *mulRes = DB.CreateCall(
+      getIntrinsicDeclaration(&M, Intrinsic::smul_with_overflow, {intType}),
+      {inner, outer});
+  Value *total = DB.CreateExtractValue(mulRes, {0}, "total");
+  Value *ovf = DB.CreateExtractValue(mulRes, {1}, "ovf");
+  Value *ldxContig = DB.CreateICmpEQ(ldxVal, inner);
+  Value *ldyContig = DB.CreateICmpEQ(ldyVal, inner);
+  Value *noOvf = DB.CreateNot(ovf);
+  Value *ldyAndNoOvf = DB.CreateAnd(ldyContig, noOvf);
+  Value *contig = DB.CreateAnd(ldxContig, ldyAndNoOvf);
+  DB.CreateCondBr(contig, fastBB, loopPreheader);
+
+  {
+    IRBuilder<> FB(fastBB);
+    Value *blasTotal = castToBlasType(
+        FB,
+        to_blas_callconv(FB, total, byRef, cublas,
+                         julia_decl ? intType : nullptr, AllocaB, "total"),
+        blasIntType);
+    SmallVector<Value *, 8> scalArgs = {blasTotal, argBeta, argY, blasOne};
+    emitBlasHelperCall(FB, M, blas, calledName, "scal", 0, scalArgs, intType,
+                       nullptr, byRef, cublas, cublasv2, cublasRetTy);
+    FB.CreateCondBr(alphaZero, end, fastAxpyBB);
+
+    IRBuilder<> FAB(fastAxpyBB);
+    SmallVector<Value *, 8> axpyArgs = {blasTotal, argAlpha, argX,
+                                        blasOne,   argY,     blasOne};
+    emitBlasHelperCall(FAB, M, blas, calledName, "axpy", 0, axpyArgs, intType,
+                       nullptr, byRef, cublas, cublasv2, cublasRetTy);
+    FAB.CreateBr(end);
+  }
+
+  IRBuilder<> LPB(loopPreheader);
+  Value *blasInner = castToBlasType(
+      LPB,
+      to_blas_callconv(LPB, inner, byRef, cublas,
+                       julia_decl ? intType : nullptr, AllocaB, "inner"),
+      blasIntType);
+  LPB.CreateBr(loopBB);
+
+  {
+    IRBuilder<> LB(loopBB);
+    PHINode *j = LB.CreatePHI(intType, 2, "j");
+    j->addIncoming(zero, loopPreheader);
+    Value *Xj =
+        lookup_with_layout(LB, fpType, nullptr, argX, ldxVal, j, nullptr);
+    Value *Yj =
+        lookup_with_layout(LB, fpType, nullptr, argY, ldyVal, j, nullptr);
+
+    SmallVector<Value *, 8> scalArgs = {blasInner, argBeta, Yj, blasOne};
+    emitBlasHelperCall(LB, M, blas, calledName, "scal", 0, scalArgs, intType,
+                       nullptr, byRef, cublas, cublasv2, cublasRetTy);
+    LB.CreateCondBr(alphaZero, loopLatchBB, loopAxpyBB);
+
+    IRBuilder<> LAB(loopAxpyBB);
+    SmallVector<Value *, 8> axpyArgs = {blasInner, argAlpha, Xj,
+                                        blasOne,   Yj,       blasOne};
+    emitBlasHelperCall(LAB, M, blas, calledName, "axpy", 0, axpyArgs, intType,
+                       nullptr, byRef, cublas, cublasv2, cublasRetTy);
+    LAB.CreateBr(loopLatchBB);
+
+    IRBuilder<> LLB(loopLatchBB);
+    Value *jNext = LLB.CreateAdd(j, one, "j.next", /*HasNUW=*/true,
+                                 /*HasNSW=*/true);
+    j->addIncoming(jNext, loopLatchBB);
+    LLB.CreateCondBr(LLB.CreateICmpEQ(jNext, outer), end, loopBB);
+  }
+
+  {
+    IRBuilder<> EndB(end);
+    EndB.CreateRetVoid();
+  }
+
+  if (llvm::verifyFunction(*F, &llvm::errs())) {
+    llvm::errs() << *F << '\n';
+    report_fatal_error("callMatAxpby helper function failed verification");
+  }
+}
+
+void callTriMatMulAdd(IRBuilder<> &B, Module &M, BlasInfo blas,
+                      StringRef calledName, Type *fpType, IntegerType *intType,
+                      Type *blasCharType, Type *blasFPType, Type *blasIntType,
+                      Type *typeVecLike, Type *charLenTy,
+                      ArrayRef<Value *> args,
+                      ArrayRef<OperandBundleDef> bundles, bool byRef,
+                      bool byRefFloat, bool cblas, bool cublas, bool cublasv2,
+                      bool julia_decl, Type *cublasRetTy) {
+  const size_t off = (cblas || cublas) ? 1 : 0;
+  assert(args.size() == off + 13 &&
+         "TriMatMulAdd expects [layout/handle,] side, uplo, trans, diag, m, n, "
+         "alpha, dA, lda, B, ldb, dB, lddb");
+
+  SmallVector<Type *, 16> paramTys;
+  for (Value *arg : args)
+    paramTys.push_back(arg->getType());
+
+  std::string fncName = makeBlasHelperName(
+      "__enzyme_tri_matmul_add", blas, calledName, intType, charLenTy, paramTys,
+      byRef, byRefFloat, cblas, cublas, cublasv2, julia_decl);
+
+  FunctionType *FT = FunctionType::get(B.getVoidTy(), paramTys, false);
+  FunctionCallee F0 = M.getOrInsertFunction(fncName, FT);
+  CallInst *C = B.CreateCall(F0, args, bundles);
+  Function *F = getFunctionFromCall(C);
+  assert(F && "expected direct BLAS helper function");
+  if (!F->empty())
+    return;
+
+  F->setLinkage(Function::LinkageTypes::InternalLinkage);
+  F->addFnAttr(Attribute::NoUnwind);
+  F->addFnAttr(Attribute::AlwaysInline);
+
+  LLVMContext &Ctx = M.getContext();
+  BasicBlock *entry = BasicBlock::Create(Ctx, "entry", F);
+  BasicBlock *workBB = BasicBlock::Create(Ctx, "work", F);
+  BasicBlock *copyFastBB = BasicBlock::Create(Ctx, "copy.fast", F);
+  BasicBlock *copyLoopBB = BasicBlock::Create(Ctx, "copy.loop", F);
+  BasicBlock *trmmBB = BasicBlock::Create(Ctx, "trmm", F);
+  BasicBlock *addFastBB = BasicBlock::Create(Ctx, "add.fast", F);
+  BasicBlock *addLoopBB = BasicBlock::Create(Ctx, "add.loop", F);
+  BasicBlock *cleanupBB = BasicBlock::Create(Ctx, "cleanup", F);
+  BasicBlock *end = BasicBlock::Create(Ctx, "exit", F);
+
+  Argument *argLayout = cblas ? F->getArg(0) : nullptr;
+  Argument *argSide = F->getArg(off + 0);
+  Argument *argUplo = F->getArg(off + 1);
+  Argument *argTrans = F->getArg(off + 2);
+  Argument *argDiag = F->getArg(off + 3);
+  Argument *argM = F->getArg(off + 4);
+  Argument *argN = F->getArg(off + 5);
+  Argument *argAlpha = F->getArg(off + 6);
+  Argument *argDA = F->getArg(off + 7);
+  Argument *argLda = F->getArg(off + 8);
+  Argument *argB = F->getArg(off + 9);
+  Argument *argLdb = F->getArg(off + 10);
+  Argument *argDB = F->getArg(off + 11);
+  Argument *argLddb = F->getArg(off + 12);
+  argSide->setName("side");
+  argUplo->setName("uplo");
+  argTrans->setName("trans");
+  argDiag->setName("diag");
+  argM->setName("m");
+  argN->setName("n");
+  argAlpha->setName("alpha");
+  argDA->setName("dA");
+  argLda->setName("lda");
+  argB->setName("B");
+  argLdb->setName("ldb");
+  argDB->setName("dB");
+  argLddb->setName("lddb");
+
+  Value *zero = ConstantInt::get(intType, 0);
+  Value *one = ConstantInt::get(intType, 1);
+
+  IRBuilder<> EB(entry);
+  Value *mVal = load_if_ref(EB, intType, argM, byRef);
+  Value *nVal = load_if_ref(EB, intType, argN, byRef);
+  Value *left = is_left(EB, argSide, byRef, cublas);
+  Value *lower = is_lower(EB, argUplo, byRef, cublas);
+  Value *normal = is_normal(EB, argTrans, byRef, cublas);
+  Value *nonunit = is_nonunit(EB, argDiag, byRef, cublas);
+  Value *d = EB.CreateSelect(nonunit, zero, one, "diag.shift");
+  Value *mSub = EB.CreateSub(mVal, d);
+  Value *nSub = EB.CreateSub(nVal, d);
+  Value *mEff = EB.CreateSelect(left, mSub, mVal, "m.eff");
+  Value *nEff = EB.CreateSelect(left, nVal, nSub, "n.eff");
+
+  IRBuilder<> AllocaB(&*entry->begin());
+
+  Value *mEmpty = EB.CreateICmpSLE(mEff, zero);
+  Value *nEmpty = EB.CreateICmpSLE(nEff, zero);
+  Value *dimEmpty = EB.CreateOr(mEmpty, nEmpty);
+  Value *alphaVal = load_if_ref(EB, fpType, argAlpha, byRefFloat);
+  Value *alphaZero = isBlasFPZero(EB, fpType, alphaVal);
+  Value *empty = EB.CreateOr(dimEmpty, alphaZero);
+  EB.CreateCondBr(empty, end, workBB);
+
+  IRBuilder<> WB(workBB);
+  Value *layoutVal = cblas ? static_cast<Value *>(argLayout) : nullptr;
+  Value *ldaVal = load_if_ref(WB, intType, argLda, byRef);
+  Value *ldbVal = load_if_ref(WB, intType, argLdb, byRef);
+  Value *lddbVal = load_if_ref(WB, intType, argLddb, byRef);
+
+  Value *dARow = WB.CreateSelect(lower, d, zero);
+  Value *dACol = WB.CreateSelect(lower, zero, d);
+  Value *dASub =
+      lookup_with_layout(WB, fpType, layoutVal, argDA, ldaVal, dARow, dACol);
+
+  Value *opIsUpper = WB.CreateXor(lower, normal);
+  Value *outIsLo = WB.CreateICmpEQ(opIsUpper, left);
+  Value *notLeft = WB.CreateNot(left);
+  Value *notOutIsLo = WB.CreateNot(outIsLo);
+
+  Value *bInRowCond = WB.CreateAnd(left, outIsLo);
+  Value *bInRow = WB.CreateSelect(bInRowCond, d, zero);
+  Value *bInColCond = WB.CreateAnd(notLeft, outIsLo);
+  Value *bInCol = WB.CreateSelect(bInColCond, d, zero);
+  Value *bInSub =
+      lookup_with_layout(WB, fpType, layoutVal, argB, ldbVal, bInRow, bInCol);
+
+  Value *dBOutRowCond = WB.CreateAnd(left, notOutIsLo);
+  Value *dBOutRow = WB.CreateSelect(dBOutRowCond, d, zero);
+  Value *dBOutColCond = WB.CreateAnd(notLeft, notOutIsLo);
+  Value *dBOutCol = WB.CreateSelect(dBOutColCond, d, zero);
+  Value *dBOutSub = lookup_with_layout(WB, fpType, layoutVal, argDB, lddbVal,
+                                       dBOutRow, dBOutCol);
+
+  Value *isRowMaj =
+      cblas ? WB.CreateICmpEQ(argLayout,
+                              ConstantInt::get(argLayout->getType(), 101))
+            : WB.getFalse();
+  Value *inner = WB.CreateSelect(isRowMaj, nEff, mEff, "inner");
+  Value *outer = WB.CreateSelect(isRowMaj, mEff, nEff, "outer");
+
+  Value *mulRes = WB.CreateCall(
+      getIntrinsicDeclaration(&M, Intrinsic::smul_with_overflow, {intType}),
+      {mEff, nEff});
+  Value *total = WB.CreateExtractValue(mulRes, {0}, "total");
+  Value *ovf = WB.CreateExtractValue(mulRes, {1}, "ovf");
+
+  Type *intPtrTy = M.getDataLayout().getIntPtrType(Ctx, 0);
+  Type *allocIntTy = intType->getBitWidth() < intPtrTy->getIntegerBitWidth()
+                         ? intPtrTy
+                         : static_cast<Type *>(intType);
+  Value *mAlloc =
+      allocIntTy == intType ? mEff : WB.CreateZExt(mEff, allocIntTy);
+  Value *nAlloc =
+      allocIntTy == intType ? nEff : WB.CreateZExt(nEff, allocIntTy);
+  Value *allocCount = WB.CreateMul(mAlloc, nAlloc, "tmp.count");
+
+  BlasTmpBuf tmpBuf = createBlasTmpAlloc(WB, AllocaB, M, F, fpType, typeVecLike,
+                                         allocCount, "tmp_trmm");
+  Value *tmp = tmpBuf.blasPtr;
+  BasicBlock *afterAllocBB = WB.GetInsertBlock();
+
+  Value *blasOne = castToBlasType(
+      WB,
+      to_blas_callconv(WB, one, byRef, cublas, julia_decl ? intType : nullptr,
+                       AllocaB, "one"),
+      blasIntType);
+  Value *blasInner = castToBlasType(
+      WB,
+      to_blas_callconv(WB, inner, byRef, cublas, julia_decl ? intType : nullptr,
+                       AllocaB, "inner"),
+      blasIntType);
+
+  Value *ldbContig = WB.CreateICmpEQ(ldbVal, inner);
+  Value *noOvf = WB.CreateNot(ovf);
+  Value *copyContig = WB.CreateAnd(ldbContig, noOvf);
+  WB.CreateCondBr(copyContig, copyFastBB, copyLoopBB);
+
+  {
+    IRBuilder<> CFB(copyFastBB);
+    Value *blasTotalCopy = castToBlasType(
+        CFB,
+        to_blas_callconv(CFB, total, byRef, cublas,
+                         julia_decl ? intType : nullptr, AllocaB, "total.copy"),
+        blasIntType);
+    SmallVector<Value *, 8> copyArgs = {blasTotalCopy, bInSub, blasOne, tmp,
+                                        blasOne};
+    emitBlasHelperCall(CFB, M, blas, calledName, "copy", 0, copyArgs, intType,
+                       nullptr, byRef, cublas, cublasv2, cublasRetTy);
+    CFB.CreateBr(trmmBB);
+  }
+
+  {
+    IRBuilder<> CLB(copyLoopBB);
+    PHINode *j = CLB.CreatePHI(intType, 2, "copy.j");
+    j->addIncoming(zero, afterAllocBB);
+    Value *Bj =
+        lookup_with_layout(CLB, fpType, nullptr, bInSub, ldbVal, j, nullptr);
+    Value *Tj =
+        lookup_with_layout(CLB, fpType, nullptr, tmp, inner, j, nullptr);
+    SmallVector<Value *, 8> copyArgs = {blasInner, Bj, blasOne, Tj, blasOne};
+    emitBlasHelperCall(CLB, M, blas, calledName, "copy", 0, copyArgs, intType,
+                       nullptr, byRef, cublas, cublasv2, cublasRetTy);
+    Value *jNext = CLB.CreateAdd(j, one, "copy.j.next", /*HasNUW=*/true,
+                                 /*HasNSW=*/true);
+    j->addIncoming(jNext, copyLoopBB);
+    CLB.CreateCondBr(CLB.CreateICmpEQ(jNext, outer), trmmBB, copyLoopBB);
+  }
+
+  IRBuilder<> TB(trmmBB);
+  Value *blasMEff = castToBlasType(
+      TB,
+      to_blas_callconv(TB, mEff, byRef, cublas, julia_decl ? intType : nullptr,
+                       AllocaB, "m.eff"),
+      blasIntType);
+  Value *blasNEff = castToBlasType(
+      TB,
+      to_blas_callconv(TB, nEff, byRef, cublas, julia_decl ? intType : nullptr,
+                       AllocaB, "n.eff"),
+      blasIntType);
+  Value *nonunitDiag =
+      makeNonUnitDiagArg(TB, AllocaB, argDiag->getType(), byRef, cublas);
+  Value *sideArg = argSide;
+  if (byRef) {
+    sideArg = castToBlasType(TB, argSide, blasCharType);
+  } else if (cblas) {
+    if (argDiag->getType()->isIntegerTy(32)) {
+      if (argSide->getType() != argDiag->getType())
+        sideArg =
+            TB.CreateSelect(left, ConstantInt::get(argDiag->getType(), 141),
+                            ConstantInt::get(argDiag->getType(), 142));
+    } else {
+      sideArg = castToBlasType(TB, argSide, argDiag->getType());
+    }
+  }
+
+  SmallVector<Value *, 16> trmmArgs;
+  if (cblas)
+    trmmArgs.push_back(argLayout);
+  trmmArgs.append({sideArg, argUplo, argTrans, nonunitDiag, blasMEff, blasNEff,
+                   argAlpha, dASub, argLda, tmp, blasInner});
+  emitBlasHelperCall(TB, M, blas, calledName, "trmm", 4, trmmArgs, intType,
+                     charLenTy, byRef, cublas, cublasv2, cublasRetTy);
+
+  Value *fpOne = castToBlasType(
+      TB,
+      to_blas_fp_callconv(TB, getBlasFPConstant(fpType, 1.0), byRefFloat,
+                          blasFPType, AllocaB, "fp.one"),
+      blasFPType);
+  Value *lddbContig = TB.CreateICmpEQ(lddbVal, inner);
+  Value *addNoOvf = TB.CreateNot(ovf);
+  Value *addContig = TB.CreateAnd(lddbContig, addNoOvf);
+  TB.CreateCondBr(addContig, addFastBB, addLoopBB);
+
+  {
+    IRBuilder<> AFB(addFastBB);
+    Value *blasTotalAdd = castToBlasType(
+        AFB,
+        to_blas_callconv(AFB, total, byRef, cublas,
+                         julia_decl ? intType : nullptr, AllocaB, "total.add"),
+        blasIntType);
+    SmallVector<Value *, 8> axpyArgs = {blasTotalAdd, fpOne,    tmp,
+                                        blasOne,      dBOutSub, blasOne};
+    emitBlasHelperCall(AFB, M, blas, calledName, "axpy", 0, axpyArgs, intType,
+                       nullptr, byRef, cublas, cublasv2, cublasRetTy);
+    AFB.CreateBr(cleanupBB);
+  }
+
+  {
+    IRBuilder<> ALB(addLoopBB);
+    PHINode *j = ALB.CreatePHI(intType, 2, "add.j");
+    j->addIncoming(zero, trmmBB);
+    Value *Tj =
+        lookup_with_layout(ALB, fpType, nullptr, tmp, inner, j, nullptr);
+    Value *dBj =
+        lookup_with_layout(ALB, fpType, nullptr, dBOutSub, lddbVal, j, nullptr);
+    SmallVector<Value *, 8> axpyArgs = {blasInner, fpOne, Tj,
+                                        blasOne,   dBj,   blasOne};
+    emitBlasHelperCall(ALB, M, blas, calledName, "axpy", 0, axpyArgs, intType,
+                       nullptr, byRef, cublas, cublasv2, cublasRetTy);
+    Value *jNext = ALB.CreateAdd(j, one, "add.j.next", /*HasNUW=*/true,
+                                 /*HasNSW=*/true);
+    j->addIncoming(jNext, addLoopBB);
+    ALB.CreateCondBr(ALB.CreateICmpEQ(jNext, outer), cleanupBB, addLoopBB);
+  }
+
+  {
+    IRBuilder<> CB(cleanupBB);
+    createBlasTmpFree(CB, M, F, tmpBuf, end, "tmp_trmm");
+  }
+
+  {
+    IRBuilder<> EndB(end);
+    EndB.CreateRetVoid();
+  }
+
+  if (llvm::verifyFunction(*F, &llvm::errs())) {
+    llvm::errs() << *F << '\n';
+    report_fatal_error("callTriMatMulAdd helper function failed verification");
+  }
 }
 
 void callTriVecMulAdd(IRBuilder<> &B, Module &M, BlasInfo blas,

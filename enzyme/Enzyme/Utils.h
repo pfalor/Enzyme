@@ -2635,6 +2635,30 @@ void copy_lower_to_upper(llvm::IRBuilder<> &B, llvm::Type *fpType,
                          llvm::Value *uplo, llvm::Value *A, llvm::Value *lda,
                          llvm::Value *N);
 
+/// Emit a helper computing Y := beta * Y + alpha * X for m x n matrices using
+/// BLAS scal/axpy.
+void callMatAxpby(llvm::IRBuilder<> &B, llvm::Module &M, BlasInfo blas,
+                  llvm::StringRef calledName, llvm::Type *fpType,
+                  llvm::IntegerType *intType, llvm::Type *blasFPType,
+                  llvm::Type *blasIntType, llvm::Type *typeVecLike,
+                  llvm::ArrayRef<llvm::Value *> args,
+                  llvm::ArrayRef<llvm::OperandBundleDef> bundles, bool byRef,
+                  bool byRefFloat, bool cblas, bool cublas, bool cublasv2,
+                  bool julia_decl, llvm::Type *cublasRetTy);
+
+/// Emit a helper computing dB += alpha * op(tri(dA)) * B for side 'L'
+/// (analogously for side 'R'), using the shifted strict-triangle submatrix of
+/// dA when diag == 'U' to avoid reading the diagonal or cancelling.
+void callTriMatMulAdd(llvm::IRBuilder<> &B, llvm::Module &M, BlasInfo blas,
+                      llvm::StringRef calledName, llvm::Type *fpType,
+                      llvm::IntegerType *intType, llvm::Type *blasCharType,
+                      llvm::Type *blasFPType, llvm::Type *blasIntType,
+                      llvm::Type *typeVecLike, llvm::Type *charLenTy,
+                      llvm::ArrayRef<llvm::Value *> args,
+                      llvm::ArrayRef<llvm::OperandBundleDef> bundles,
+                      bool byRef, bool byRefFloat, bool cblas, bool cublas,
+                      bool cublasv2, bool julia_decl, llvm::Type *cublasRetTy);
+
 /// Emit a helper computing dx += op(tri(dA)) * x, using the shifted
 /// strict-triangle submatrix of dA when diag == 'U' to avoid reading the
 /// diagonal or cancelling.
